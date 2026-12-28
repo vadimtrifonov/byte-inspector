@@ -50,6 +50,27 @@ def counted(total, shown, word="results"):
     return {word: total, **({"showing": len(shown)} if total > len(shown) else {})}
 
 
+def answer(summary, rows):
+    """Report notes from address facts once per answer, including those on nested targets."""
+    notes = {}
+
+    def collect(fields):
+        if note := fields.pop("note", None):
+            notes[note] = None
+        for key, value in fields.items():
+            if isinstance(value, dict):
+                collect(value)
+                if not value:  # A target may have had only a note.
+                    fields[key] = None
+
+    collect(summary)
+    for row in rows:
+        collect(row)
+    if notes:
+        summary["note"] = "; ".join(notes)
+    return summary, rows
+
+
 def text_run(data, begin, end, low, high, step):
     """Widen [begin, end) over the text characters on both sides of it, within [low, high)."""
     end = AFTER[step].match(data, end, max(end, high)).end()  # a match can run past its section
@@ -147,6 +168,8 @@ class Inspector:
         return None
 
     def code_facts(self, va):
+        if error := self.source.unwind_error:
+            return {"note": error}
         start = self.functions.start(va)
         if start is None:
             return {}
@@ -393,7 +416,9 @@ class Inspector:
             identity["pe_warnings"] = "; ".join(warnings)
         parts = {
             "sections": ({**identity, "results": len(sections)}, sections),
-            "imports": ({**counted(total_imports, imports), "names_unavailable": unnamed or None}, imports),
+            "imports": answer(
+                {**counted(total_imports, imports), "names_unavailable": unnamed or None}, imports
+            ),
             "exports": (counted(total_exports, exports), exports),
         }
         if record:  # what the process had loaded, and what could not be read from it
@@ -476,7 +501,7 @@ class Inspector:
 
         shown, total = limited(hits(), limit)
         rows = [row(at, length, codec) for at, length, codec in shown]
-        return [({**counted(total, rows), "scanned_bytes": sum(b - a for a, b in spans)}, rows)]
+        return [answer({**counted(total, rows), "scanned_bytes": sum(b - a for a, b in spans)}, rows)]
 
     def _string_row(self, at, length, codec):
         """The text around a match; the row leads with the start of that text, however far back it is."""
@@ -559,7 +584,7 @@ class Inspector:
         summary = counted(total, rows)
         if target is not None:
             summary["target"] = self.facts(target) or None
-        return [(summary, rows)]
+        return [answer(summary, rows)]
 
     def _site_row(self, ins, boundary, targets):
         row = self.instruction(ins, targets=targets)
@@ -664,7 +689,7 @@ class Inspector:
         if total + pointers > len(rows):
             summary["showing"] = len(rows)
         summary.update(stops)
-        return [(summary, rows)]
+        return [answer(summary, rows)]
 
     def _instructions(self, raw, begin, cells):
         """The address and size of each instruction in a range, in order.
@@ -731,6 +756,7 @@ class Inspector:
         elif offset + width * count > len(source.data):
             raise ValueError("Read exceeds the file")
         raw = source.data[offset : offset + width * count]
+        summary = {"type": value_type, "count": count}
         rows = []
         if value_type == "u8":
             for at in range(0, count, 16):
@@ -739,7 +765,7 @@ class Inspector:
                 rows.append(
                     {"address": source.show_offset(offset + at), "bytes": chunk.hex(" "), "ascii": text}
                 )
-            return [({"type": value_type, "count": count}, rows)]
+            return [answer(summary, rows)]
         for at in range(0, len(raw), width):
             cell = raw[at : at + width]
             (value,) = struct.unpack(fmt, cell)
@@ -751,7 +777,7 @@ class Inspector:
             else:
                 row.update(value=value, hex=hex(value % (1 << (8 * width))))
             rows.append(row)
-        return [({"type": value_type, "count": count}, rows)]
+        return [answer(summary, rows)]
 
     def rtti(self, name, *, slots=16, slot_start=0, limit=100):
         source = self.source
@@ -781,7 +807,7 @@ class Inspector:
                 "slots": len(rows),
                 "table_ends_before_slot": count if count < slot_start + slots else None,
             }
-            answers.append((summary, rows))
+            answers.append(answer(summary, rows))
         return answers
 
     def describe(self, address, *, limit=100):
@@ -798,7 +824,7 @@ class Inspector:
                 )
             ]
         if not source.holds(va):
-            return [({"outside_the_image": True, **self.elsewhere(va)}, [])]
+            return [answer({"outside_the_image": True, **self.elsewhere(va)}, [])]
         summary = source.place(va, offset)
 
         def names(address):
@@ -853,8 +879,8 @@ class Inspector:
                 yield row
 
         shown, total = limited(rows(), limit)
-        note = summary.pop("note", None)
-        return [({**summary, **counted(total, shown), "note": note}, shown)]
+        summary.update(counted(total, shown))
+        return [answer(summary, shown)]
 
     def _slot_row(self, cell, table, index):
         return {

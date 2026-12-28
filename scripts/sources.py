@@ -98,7 +98,7 @@ class Memory:
     from_process = (
         True  # whether the bytes are what a process held at one moment, not a file's initial values
     )
-    packed = unread = None
+    packed = unread = unwind_error = None
     damaged = ()
     holes = ()
     sections = entries = starts = exports = ()
@@ -578,8 +578,28 @@ class PE(Memory):
         return any(entry == wanted for (entry,) in struct.iter_unpack("<H", block[: len(block) & ~1]))
 
     @cached_property
+    def _exception_directory(self):
+        # Cache validation failures too: a pointer table can ask for thousands of function names.
+        try:
+            return self._read_entries(), None
+        except ValueError as exc:
+            if self.from_process:
+                return None, f"{self.name} (base va:{self.base:#x}): {exc}"
+            return None, str(exc)
+
+    @property
+    def unwind_error(self):
+        return self._exception_directory[1]
+
+    @cached_property
     def entries(self):
         """RUNTIME_FUNCTION entries (begin RVA, end RVA, unwind-info RVA), sorted."""
+        entries, error = self._exception_directory
+        if error:
+            raise ValueError(error)
+        return entries
+
+    def _read_entries(self):
         rva, size = self.directory(3)
         if not size:
             return []
@@ -587,9 +607,9 @@ class PE(Memory):
             raise ValueError("Exception directory size is not a multiple of RUNTIME_FUNCTION size")
         try:
             raw = self.read(self.base + rva, size)
-        except ValueError:
+        except ValueError as exc:
             if "unwind data" not in self.damaged:
-                raise
+                raise ValueError(f"Cannot read unwind data: {exc}") from None
             # Unreadable in the process: what does not need function bounds still answers, and
             # every summary carries the warning.
             return []

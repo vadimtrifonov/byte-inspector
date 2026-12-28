@@ -534,11 +534,62 @@ class InspectorTests(unittest.TestCase):
         self.assertEqual(
             [row.get("ordinal") for row in one(shared.describe("rva:0x1050"))[1]][:3], [None, 1, 2]
         )
-        # Overlapping unwind entries prevent function identification, not export lookup.
-        overlap = self.patched({0x300C: struct.pack("<I", 0x1010)})
-        summary, rows = one(overlap.describe("rva:0x1050"))
-        self.assertIn("exception-directory", summary["note"])
-        self.assertEqual(rows, [export])
+
+    def test_overlapping_unwind_entries_do_not_hide_exports_or_pointers(self):
+        inspector = self.patched({0x300C: struct.pack("<I", 0x1010)})
+        summary, (export,) = one(inspector.describe("rva:0x1050"))
+        note = summary["note"]
+        self.assertIn("exception-directory", note)
+        self.assertEqual(export["export"], "Exported")
+
+        target = {"address": "rva:0x1050", "export": "Exported"}
+        summary, (slot,) = one(inspector.describe("rva:0x2548"))
+        self.assertEqual(summary["note"], note)
+        self.assertEqual((slot["class"], slot["slot"], slot["points_to"]), ("Widget", 0, target))
+
+        summary, rows = one(inspector.data("rva:0x2080", value_type="pointer", count=3))
+        self.assertEqual(summary["note"], note)
+        self.assertEqual(
+            [row["points_to"] for row in rows],
+            [target, {"address": "rva:0x2040", "string": "AnchorName"}, {"address": "rva:0x10a0"}],
+        )
+        summary, rows = one(inspector.refs("rva:0x1050", kind="pointer"))
+        self.assertEqual((summary["note"], summary["target"]), (note, {"export": "Exported"}))
+        self.assertEqual(addresses(rows), ["rva:0x2080", "rva:0x2508", "rva:0x2548"])
+
+        summary, _ = one(inspector.data("rva:0x2088", value_type="pointer", count=1))
+        self.assertNotIn("note", summary)
+        with self.assertRaisesRegex(ValueError, "exception-directory"):
+            inspector.disasm("rva:0x1050", function=True)
+
+    def test_identical_unwind_errors_distinguish_two_loaded_copies_of_a_dll(self):
+        overlap = {0x300C: struct.pack("<I", 0x1010)}
+        base = BASE + 0x10000
+        pointers = struct.pack("<QQ", BASE + 0x10A0, base + 0x10A0)
+        home = self.loaded("home.bin", patches=overlap)
+        other = self.loaded(base=base, patches={**overlap, 0x2080: pointers})
+        other.source.home = home.source
+        other.elsewhere = home.facts
+
+        summary, _ = one(other.data("rva:0x2080", value_type="pointer", count=2))
+        self.assertEqual(summary["note"].count("exception-directory"), 2)
+        for address in (BASE, base):
+            self.assertIn(f"fixture.dll (base va:{address:#x})", summary["note"])
+
+    def test_a_jump_back_into_the_home_module_reports_its_unwind_error_once(self):
+        home = self.patched({0x300C: struct.pack("<I", 0x1010)})
+        jump = b"\xff\x25\0\0\0\0" + struct.pack("<Q", BASE + 0x1050)
+        other = self.loaded(base=BASE + 0x10000, patches={0x10B0: jump})
+        other.source.home = home.source
+        other.elsewhere = home.facts  # as in Live.where for an address in the home module
+
+        # Start inside the jump so the listing has a note of its own, too.
+        summary, (instruction, cell) = one(other.disasm("rva:0x10b1", before=1, byte_count=len(jump) - 1))
+        self.assertIn("does not arrive", summary["note"])
+        self.assertEqual(summary["note"].count("exception-directory"), 1)
+        target = {"address": "rva:0x1050", "export": "Exported"}
+        self.assertEqual(instruction["target"]["points_to"], target)
+        self.assertEqual(cell["points_to"], target)
 
     def test_describe_locates_an_address_inside_a_function(self):
         describe = self.inspector.describe
@@ -641,7 +692,7 @@ class InspectorTests(unittest.TestCase):
         _, (match,) = one(inspector.find(text="State", encoding="utf-16le"))
         self.assertEqual((match["address"], match["match"]), ("rva:0x10f0", "+5"))
         summary, (row,) = one(inspector.describe("rva:0x10f3"))
-        self.assertIsNone(summary["note"])
+        self.assertNotIn("note", summary)
         self.assertEqual(
             (row["address"], row["string"], row["query_at"]), ("rva:0x10f0", "RadioState", "+0x3")
         )
