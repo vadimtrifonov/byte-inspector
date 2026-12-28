@@ -245,7 +245,7 @@ class Run:
 
     @staticmethod
     def function(inspector, address):
-        found = inspector.functions.function(inspector.source.va(address))
+        found = inspector.function_at(inspector.source.va(address))
         return found.start, {"function": inspector.source.show(found.start)}
 
     def __call__(self):

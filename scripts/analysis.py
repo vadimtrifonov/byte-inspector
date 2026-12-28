@@ -31,6 +31,7 @@ RIP_CELL = re.compile(r"qword ptr \[rip(?: ([+-]) (\w+))?\]")  # the operand of 
 STRING_SHOWN = 120  # characters of a string shown beside an address
 MATCH_SHOWN = 256  # characters of a string shown around a text match
 TEXT = rb"[\t\n\r\x20-\x7e]"
+CODE_ASCII = re.compile(rb"[\x20-\x7e]{5}")  # more than a DWORD of printable text
 # By character width: the text after a position and, matched on reversed bytes, the text before it.
 AFTER = {1: re.compile(TEXT + b"*"), 2: re.compile(b"(?:" + TEXT + rb"\x00)*")}
 BEFORE = {1: AFTER[1], 2: re.compile(rb"(?:\x00" + TEXT + b")*")}
@@ -104,38 +105,42 @@ class Inspector:
         self.classes = Classes(source)
 
     @cached_property
-    def decoder(self):
-        md = cs.Cs(cs.CS_ARCH_X86, cs.CS_MODE_64)
-        md.detail = True
-        return md
-
-    @cached_property
     def lowered(self):
         return self.source.data.lower()
 
     # What an address holds
 
-    def string_around(self, va):
+    def string_around(self, va, region):
         """(start VA, text, encoding) of the NUL-terminated string that holds this address.
 
         Text is printable ASCII, tabs, and line breaks in either encoding; long text is cut with '...'.
         """
-        source = self.source
-        region = source.region_of(va)
-        if region is None:
+        if region is None or (region.executable and self.source.owner(va) is not None):
             return None
-        data = source.data
+        data = self.source.data
         at = region.offset + va - region.va
         low, high = region.offset, region.offset + region.size
-        # The address can be the second byte of a UTF-16 character, so that character is tried as well.
-        for encoding, step, origin in (("ascii", 1, at), ("utf-16le", 2, at), ("utf-16le", 2, at - 1)):
-            if origin < low:
+        # Try both bytes of a wide character before interpreting its low byte as the end of ASCII.
+        for encoding, step, origin in (("utf-16le", 2, at), ("utf-16le", 2, at - 1), ("ascii", 1, at)):
+            if origin < low or origin + step > high or (step == 2 and data[origin + 1]):
                 continue
             begin, end = text_run(data, origin, origin, low, high, step)
             if end == origin or end - begin < 3 * step:
                 continue
             if end + step > high or data[end : end + step] != b"\0" * step:
                 continue
+            if region.executable:
+                # Displacements and jump-table entries often look like short ASCII strings. Look for a
+                # separate literal after padding or a terminator, not the middle of an instruction.
+                if begin > low and data[begin - 1] not in (0, 0xCC):
+                    continue
+                if step == 1 and not CODE_ASCII.search(data, begin, end):
+                    continue
+                try:
+                    if self.functions.estimate(va, require_call=True):
+                        return None
+                except ValueError:
+                    pass  # No function could be estimated here.
             shown = min(end, begin + STRING_SHOWN * step)
             text = data[begin:shown].decode(encoding) + ("..." if shown < end else "")
             return region.va + begin - low, text, encoding
@@ -147,13 +152,34 @@ class Inspector:
             return {}
         return {"function_start": True} if start == va else {"function": self.source.show(start)}
 
+    def _function_or_string(self, va, region):
+        """Return (function, text) for the address, with at most one of them set."""
+        text = self.string_around(va, region)
+        if text or region is None or not region.executable:
+            return None, text
+        found = self.functions.function(va)
+        if found.estimated and found.start != va and self.string_around(found.start, region):
+            start = self.source.show(found.start)
+            raise ValueError(f"Estimated function start {start} looks like a string; use disasm --bytes N")
+        return found, None
+
+    def function_at(self, va):
+        """Resolve an address requested as code without mistaking an embedded literal for a leaf."""
+        region = self.source.region_of(va)
+        if region is None or not region.executable:
+            return self.functions.function(va)
+        found, text = self._function_or_string(va, region)
+        if text:
+            raise ValueError("The address looks like a string; use --bytes to decode it as instructions")
+        return found
+
     def site_function(self, va):
         """The function an instruction is in; an estimate, labelled as one, where there is no unwind data."""
         start = self.functions.start(va)
         if start is not None:
             return {"function": self.source.show(start)}
         try:
-            found = self.functions.function(va)
+            found = self.function_at(va)
         except ValueError:
             return {}
         return {"function": self.source.show(found.start), "estimated_from": ", ".join(found.estimated)}
@@ -244,7 +270,7 @@ class Inspector:
         return {"class": readable(found[0].name), "slot": found[1]} if found else {}
 
     def facts(self, va):
-        """What is known cheaply about an address: an import or a stub for one, an export, a function, a class slot, or a string."""
+        """What an address holds: an import or its stub, an export, a function, a class slot, or a string."""
         source = self.source
         if not source.holds(va):
             return self.elsewhere(va)
@@ -261,11 +287,12 @@ class Inspector:
         if region is None:
             return source.missing(va)
         if region.executable:
-            return {**self.code_facts(va), **self.import_stub(va)}
-        found = self.slot_facts(va)
+            found = {**self.code_facts(va), **self.import_stub(va)}
+        else:
+            found = self.slot_facts(va)
         if found:
             return found
-        found = self.string_around(va)
+        found = self.string_around(va, region)
         if not found:
             return {}
         return {"string": found[1]} if found[0] == va else {"inside_string": source.show(found[0])}
@@ -517,7 +544,7 @@ class Inspector:
         def sites():
             """(instruction, boundary evidence), then (offset of a pointer cell, None)."""
             if kind != "pointer":
-                scanner = ReferenceScanner(source, self.functions, self.decoder)
+                scanner = ReferenceScanner(self.functions)
                 yield from scanner.code(target, kind, displacement, code_spans)
             if target is not None and kind in ("all", "pointer"):
                 for offset in pointers(source, target, source.spans(**scope)):
@@ -558,7 +585,7 @@ class Inspector:
         if function and before:
             raise ValueError("--before does not apply to a whole function")
         if function:
-            found = self.functions.function(va)
+            found = self.function_at(va)
             ranges = found.pieces
             size = sum(end - begin for begin, end in ranges)
             summary.update(function=source.show(found.start), **self.export_name(found.start))
@@ -625,7 +652,7 @@ class Inspector:
                 if len(rows) >= limit:
                     break
                 code = raw[at - begin : cell - begin]
-                for ins in self.decoder.disasm(code, at, count=limit - len(rows)):
+                for ins in self.functions.decoder.disasm(code, at, count=limit - len(rows)):
                     rows.append(self.instruction(ins, show_bytes=show_bytes))
                 if cell == end or len(rows) >= limit:
                     break
@@ -789,13 +816,13 @@ class Inspector:
             if va in source.imports:
                 yield {"address": source.show(va), **self.import_cell(va)}
             region = source.region_of(va)
-            if region is not None and region.executable:
-                try:
-                    found = self.functions.function(va)
-                except ValueError as exc:
-                    summary["note"] = str(exc)
-                    yield from names(va)
-                    return
+            try:
+                found, text = self._function_or_string(va, region)
+            except ValueError as exc:
+                summary["note"] = str(exc)
+                yield from names(va)
+                return
+            if found:
                 row = {"address": source.show(found.start), **self._function_fields(found, "function_pieces")}
                 row["function_size"] = hex(sum(end - begin for begin, end in found.pieces))
                 if va != found.start:
@@ -818,7 +845,6 @@ class Inspector:
             found = self.classes.slot_at(va)
             if found:
                 yield {**self._slot_row(va, *found), "points_to": self.held(self.classes.code_pointer(va))}
-            text = self.string_around(va)
             if text:
                 start, shown, encoding = text
                 row = {"address": source.show(start), "string": shown, "encoding": encoding}

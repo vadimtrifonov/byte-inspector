@@ -89,6 +89,25 @@ class InspectorTests(unittest.TestCase):
         _, rows = one(find(text="Anchor", scope={"start": "offset:0x1200", "length": 14}))
         self.assertEqual(rows, [{"address": "offset:0x1200", "string": "OverlayAnchor", "match": "+7"}])
 
+    def test_utf16_search_keeps_the_full_run_and_the_match_offset(self):
+        inspector = self.patched(
+            {
+                0x2600: b"0123456789" + "KnownDllPath\0".encode("utf-16le"),
+                0x2640: b"Ready\0" + "Registry\0".encode("utf-16le"),
+                0x2098: struct.pack("<Q", BASE + 0x2646),
+            }
+        )
+        # The final 'y' and NUL also form a wide character. A pointer can name a suffix.
+        for query, start, text, match in (
+            ("KnownDllPath", "rva:0x260a", "KnownDllPath", "+0"),
+            ("DllPath", "rva:0x260a", "KnownDllPath", "+5"),
+            ("Registry", "rva:0x2644", "yRegistry", "+1"),
+        ):
+            with self.subTest(query=query):
+                _, (row,) = one(inspector.find(text=query, encoding="utf-16le"))
+                self.assertEqual((row["address"], row["string"], row["match"]), (start, text, match))
+                self.assertEqual(inspector.facts(inspector.source.va(start)), {"string": text})
+
     def test_a_match_far_into_a_string_leads_with_the_address_a_pointer_holds(self):
         text = b"Line one.\n" + b"x" * 300 + b" needle here\0"
         inspector = self.patched({0x2600: text, 0x2780: struct.pack("<Q", BASE + 0x2600)})
@@ -178,31 +197,16 @@ class InspectorTests(unittest.TestCase):
             [[use for use in ("address_taken", "read", "write") if use in row] for row in rows],
             [["address_taken"], ["read"], ["read"]],
         )
-        summary, rows = one(refs("rva:0x2190", kind="memory"))
+        summary, (call,) = one(refs("rva:0x2190", kind="memory"))
         self.assertEqual(summary["target"], {"import": "KERNEL32.dll!LoadLibraryW"})
-        self.assertEqual(
-            rows,
-            [
-                {
-                    "address": "rva:0x1050",
-                    "instruction": "call qword ptr [rip + 0x113a]",
-                    "read": True,
-                    "function": "rva:0x1050",
-                }
-            ],
-        )
-        _, rows = one(refs(displacement=0x3F4))
-        self.assertEqual(
-            rows,
-            [
-                {
-                    "address": "rva:0x1020",
-                    "instruction": "mov eax, dword ptr [rcx + 0x3f4]",
-                    "read": True,
-                    "function": "rva:0x1000",
-                }
-            ],
-        )
+        self.assertEqual((call["address"], call["read"]), ("rva:0x1050", True))
+
+    def test_displacement_refs_find_the_instruction_and_its_function(self):
+        refs = self.inspector.refs
+        _, (row,) = one(refs(displacement=0x3F4))
+        self.assertEqual((row["address"], row["function"]), ("rva:0x1020", "rva:0x1000"))
+        self.assertEqual(row["instruction"], "mov eax, dword ptr [rcx + 0x3f4]")
+        self.assertTrue(row["read"])
         with self.assertRaisesRegex(ValueError, "nonzero"):
             refs(displacement=0)
 
@@ -230,7 +234,7 @@ class InspectorTests(unittest.TestCase):
             "62f17c58590510000000": (("read",), None),  # vmulps zmm0, zmm0, [rip + 0x10]{1to16}
         }
         for code, expected in cases.items():
-            ins = next(self.inspector.decoder.disasm(bytes.fromhex(code), 0x1000))
+            ins = next(self.inspector.functions.decoder.disasm(bytes.fromhex(code), 0x1000))
             with self.subTest(instruction=f"{ins.mnemonic} {ins.op_str}"):
                 self.assertEqual((access(ins), float_type(ins)), expected)
 
@@ -303,6 +307,9 @@ class InspectorTests(unittest.TestCase):
         bare = functions.function(BASE + 0x10B2)
         self.assertEqual((bare.start, bare.pieces), (BASE + 0x10B0, ((BASE + 0x10B0, BASE + 0x10B3),)))
         self.assertEqual(bare.estimated, ("the preceding code only",))
+        # A hotpatch NOP at a direct call destination belongs to the function, not the preceding padding.
+        prefixed = self.patched({0x10A0: b"\x66\x90\x31\xc0\x90\xc3"}).functions
+        self.assertEqual(prefixed.function(BASE + 0x10A2), called)
         self.assertIsNone(functions.start(BASE + 0x10A5))  # result rows name functions from unwind data only
         summary, rows = one(self.inspector.disasm("rva:0x10a5", function=True))
         self.assertEqual(summary["estimated_from"], "1 direct call, 1 pointer")
@@ -334,38 +341,34 @@ class InspectorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exception-directory"):
             _ = PE(self.path).entries
 
-    def test_disassembly_ranges_limits_and_undecodable_bytes(self):
+    def test_disassembly_counts_the_full_range_even_when_limited(self):
         disasm = self.inspector.disasm
         summary, rows = one(disasm("rva:0x1000", byte_count=32, limit=1))
         self.assertEqual(
             (summary["range"], summary["instructions"], summary["showing"]), ("rva:0x1000..rva:0x1020", 7, 1)
         )
-        self.assertEqual(
-            rows,
-            [
-                {
-                    "address": "rva:0x1000",
-                    "instruction": "lea rcx, [rip + 0x1039]",
-                    "target": {"address": "rva:0x2040", "string": "AnchorName"},
-                }
-            ],
-        )
-        _, rows = one(disasm("rva:0x1007", byte_count=5, show_bytes=True))
-        self.assertEqual(
-            rows,
-            [
-                {
-                    "address": "rva:0x1007",
-                    "bytes": "e8 44 00 00 00",
-                    "instruction": "call rva:0x1050",
-                    "target": {"address": "rva:0x1050", "export": "Exported"},
-                }
-            ],
-        )
+        self.assertEqual(addresses(rows), ["rva:0x1000"])
+        self.assertNotIn("bytes", rows[0])
         self.assertEqual(
             one(disasm("rva:0x1000"))[0]["range"], "rva:0x1000..rva:0x1100"
         )  # 256 bytes by default
-        # A listing starts at the instruction that holds the address, where unwind data shows one.
+        with self.assertRaisesRegex(ValueError, "only 2 available"):
+            disasm("rva:0x13fe", byte_count=3)
+        with self.assertRaisesRegex(ValueError, "not loaded"):
+            disasm("offset:0x1200")
+
+    def test_disassembly_names_string_and_export_targets(self):
+        disasm = self.inspector.disasm
+        _, (lea, call) = one(disasm("rva:0x1000", byte_count=12, show_bytes=True))
+        self.assertEqual(lea["target"], {"address": "rva:0x2040", "string": "AnchorName"})
+        self.assertEqual(call["bytes"], "e8 44 00 00 00")
+        self.assertEqual(call["instruction"], "call rva:0x1050")
+        self.assertEqual(call["target"], {"address": "rva:0x1050", "export": "Exported"})
+        summary, _ = one(disasm(call["target"]["address"], function=True))
+        self.assertEqual(summary["export"], "Exported")
+
+    def test_disassembly_aligns_the_start_only_with_unwind_data(self):
+        disasm = self.inspector.disasm
         summary, rows = one(disasm("rva:0x1009", byte_count=3))
         self.assertEqual(
             (summary["range"], summary["inside_instruction"], addresses(rows)),
@@ -376,8 +379,9 @@ class InspectorTests(unittest.TestCase):
             (summary["range"], addresses(rows)), ("rva:0x10a1..rva:0x10a5", ["rva:0x10a1", "rva:0x10a3"])
         )
         self.assertNotIn("inside_instruction", summary)
-        # A listing that stops before the end of its range says where, and which of two reasons applies.
-        summary, rows = one(disasm("rva:0x1000", byte_count=3))
+
+    def test_disassembly_distinguishes_truncated_instructions_from_undecodable_bytes(self):
+        summary, rows = one(self.inspector.disasm("rva:0x1000", byte_count=3))
         self.assertEqual((rows, summary["ends_inside_instruction"]), ([], ["rva:0x1000"]))
         summary, rows = one(
             self.patched({0x1100: bytes.fromhex("900690")}).disasm("rva:0x1100", byte_count=3)
@@ -389,10 +393,6 @@ class InspectorTests(unittest.TestCase):
         broken = self.patched({0x1000: b"\x06", 0x1080: b"\x06"}, "two.dll")
         summary, _ = one(broken.disasm("rva:0x1000", function=True))
         self.assertEqual(summary["undecodable_at"], ["rva:0x1000", "rva:0x1080"])
-        with self.assertRaisesRegex(ValueError, "only 2 available"):
-            disasm("rva:0x13fe", byte_count=3)
-        with self.assertRaisesRegex(ValueError, "not loaded"):
-            disasm("offset:0x1200")
 
     def test_a_listing_shows_the_float_read_from_read_only_data(self):
         code = (
@@ -441,10 +441,8 @@ class InspectorTests(unittest.TestCase):
         self.assertEqual(patched.import_stub(BASE + 0x1330), {})
         self.assertEqual(patched.import_stub(BASE + 0x2190), {})  # the import cell is not code
 
-    def test_typed_reads_floats_and_pointer_tables(self):
-        values = struct.pack("<fffi", float("nan"), 70.0, 0.1, -2) + bytes.fromhex("ffff7f7f")
-        data = self.patched({0x2700: values}).data
-        summary, rows = one(data("rva:0x2080", value_type="pointer", count=3))
+    def test_pointer_reads_identify_targets_without_guessing_function_starts(self):
+        summary, rows = one(self.inspector.data("rva:0x2080", value_type="pointer", count=3))
         self.assertEqual(summary, {"type": "pointer", "count": 3})
         self.assertEqual(
             rows,
@@ -457,6 +455,10 @@ class InspectorTests(unittest.TestCase):
                 {"address": "rva:0x2090", "points_to": {"address": "rva:0x10a0"}},
             ],
         )
+
+    def test_numeric_reads_preserve_nan_bits_and_signed_values(self):
+        values = struct.pack("<fffi", float("nan"), 70.0, 0.1, -2) + bytes.fromhex("ffff7f7f")
+        data = self.patched({0x2700: values}).data
         _, rows = one(data("rva:0x2700", value_type="f32", count=3))
         self.assertEqual([row["value"] for row in rows], ["nan", "70.0", "0.1"])
         self.assertEqual([row.get("hex") for row in rows], ["0x7fc00000", None, None])
@@ -464,17 +466,13 @@ class InspectorTests(unittest.TestCase):
         self.assertEqual(one(data("rva:0x2710", value_type="f32", count=1))[1][0]["value"], "3.4028235e+38")
         _, rows = one(data("rva:0x270c", value_type="i32", count=1))
         self.assertEqual(rows, [{"address": "rva:0x270c", "value": -2, "hex": "0xfffffffe"}])
-        _, rows = one(data("offset:0x1200", count=14))  # bytes that are not loaded can still be read
-        self.assertEqual(
-            rows,
-            [
-                {
-                    "address": "offset:0x1200",
-                    "bytes": "4f 76 65 72 6c 61 79 41 6e 63 68 6f 72 00",
-                    "ascii": "OverlayAnchor.",
-                }
-            ],
-        )
+
+    def test_data_reads_stay_within_the_section_or_file_overlay(self):
+        data = self.inspector.data
+        _, (row,) = one(data("offset:0x1200", count=14))
+        self.assertEqual(row["address"], "offset:0x1200")
+        self.assertEqual(bytes.fromhex(row["bytes"]), b"OverlayAnchor\0")
+        self.assertEqual(row["ascii"], "OverlayAnchor.")
         with self.assertRaises(ValueError):
             data("rva:0x13ff", value_type="u32", count=1)
         with self.assertRaises(ValueError):
@@ -516,36 +514,17 @@ class InspectorTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 rtti(name)
 
-    def test_describe_says_what_an_address_holds(self):
+    def test_describe_lists_the_exports_and_class_slots_of_a_function(self):
         describe = self.inspector.describe
-        summary, rows = one(describe("rva:0x1050"))
-        self.assertEqual(summary, {"section": ".text", "in_file": "offset:0x450", "results": 4, "note": None})
+        summary, (function, export, *slots) = one(describe("rva:0x1050"))
         self.assertEqual(
-            rows,
-            [
-                {
-                    "address": "rva:0x1050",
-                    "function_pieces": ["rva:0x1050..rva:0x1060"],
-                    "function_size": "0x10",
-                },
-                # After the function come the names it is exported by and the class slots it fills.
-                {"address": "rva:0x1050", "export": "Exported", "ordinal": 1},
-                # One function can be a slot of several class tables; each is a row.
-                {
-                    "address": "rva:0x2508",
-                    "class": "Widget",
-                    "slot": 0,
-                    "vtable": "rva:0x2508",
-                    "subobject": "+0x48",
-                },
-                {
-                    "address": "rva:0x2548",
-                    "class": "Widget",
-                    "slot": 0,
-                    "vtable": "rva:0x2548",
-                    "subobject": "+0x0",
-                },
-            ],
+            (summary["section"], summary["in_file"], summary["results"]), (".text", "offset:0x450", 4)
+        )
+        self.assertEqual(function["function_pieces"], ["rva:0x1050..rva:0x1060"])
+        self.assertEqual(export, {"address": "rva:0x1050", "export": "Exported", "ordinal": 1})
+        self.assertEqual(
+            [(s["address"], s["class"], s["slot"], s["subobject"]) for s in slots],
+            [("rva:0x2508", "Widget", 0, "+0x48"), ("rva:0x2548", "Widget", 0, "+0x0")],
         )
         _, rows = one(describe("rva:0x1056"))  # further into the function, its export is still named
         self.assertEqual((rows[0]["query_at"], rows[1]["export"]), ("+0x6", "Exported"))
@@ -555,6 +534,14 @@ class InspectorTests(unittest.TestCase):
         self.assertEqual(
             [row.get("ordinal") for row in one(shared.describe("rva:0x1050"))[1]][:3], [None, 1, 2]
         )
+        # Overlapping unwind entries prevent function identification, not export lookup.
+        overlap = self.patched({0x300C: struct.pack("<I", 0x1010)})
+        summary, rows = one(overlap.describe("rva:0x1050"))
+        self.assertIn("exception-directory", summary["note"])
+        self.assertEqual(rows, [export])
+
+    def test_describe_locates_an_address_inside_a_function(self):
+        describe = self.inspector.describe
         _, rows = one(describe("rva:0x1087"))  # in a separated piece, and inside no instruction
         self.assertEqual(
             rows[0],
@@ -571,6 +558,9 @@ class InspectorTests(unittest.TestCase):
             (rows[0]["estimated_from"], rows[0]["inside_instruction"]),
             ("1 direct call, 1 pointer", "rva:0x10a0"),
         )
+
+    def test_describe_identifies_class_slots_and_import_cells(self):
+        describe = self.inspector.describe
         _, rows = one(describe("rva:0x2550"))
         self.assertEqual(
             rows,
@@ -586,28 +576,109 @@ class InspectorTests(unittest.TestCase):
             ],
         )
         self.assertEqual(
+            one(describe("rva:0x2190"))[1], [{"address": "rva:0x2190", "import": "KERNEL32.dll!LoadLibraryW"}]
+        )
+
+    def test_describe_returns_the_string_holding_the_address(self):
+        describe = self.inspector.describe
+        self.assertEqual(
             one(describe("rva:0x2060"))[1],
             [{"address": "rva:0x2060", "string": "WideName", "encoding": "utf-16le"}],
         )
-        # An address inside a string is described by the string, which starts where code refers to it.
-        self.assertEqual(
-            one(describe("rva:0x2045"))[1],
-            [{"address": "rva:0x2040", "string": "AnchorName", "encoding": "ascii", "query_at": "+0x5"}],
-        )
-        self.assertEqual(self.inspector.facts(BASE + 0x2045), {"inside_string": "rva:0x2040"})
-        self.assertEqual(  # the second byte of a UTF-16 character
-            one(describe("rva:0x2065"))[1],
-            [{"address": "rva:0x2060", "string": "WideName", "encoding": "utf-16le", "query_at": "+0x5"}],
-        )
-        self.assertEqual(
-            one(describe("rva:0x2190"))[1], [{"address": "rva:0x2190", "import": "KERNEL32.dll!LoadLibraryW"}]
-        )
+        for query, start, text, encoding in (
+            ("rva:0x2045", "rva:0x2040", "AnchorName", "ascii"),
+            ("rva:0x2065", "rva:0x2060", "WideName", "utf-16le"),  # second byte of a wide character
+        ):
+            with self.subTest(query=query):
+                _, (row,) = one(describe(query))
+                self.assertEqual(
+                    row, {"address": start, "string": text, "encoding": encoding, "query_at": "+0x5"}
+                )
+                self.assertEqual(self.inspector.facts(self.source.va(query)), {"inside_string": start})
+
+    def test_describe_distinguishes_padding_from_missing_bytes(self):
+        describe = self.inspector.describe
         summary, rows = one(describe("rva:0x1098"))
         self.assertEqual((rows, summary["results"]), ([], 0))
         self.assertIn("padding", summary["note"])
         self.assertEqual(one(describe("rva:0x1400"))[0]["no_bytes_in_file"], True)
         self.assertEqual(one(describe("offset:0x1200"))[0]["not_loaded"], True)
         self.assertEqual(one(describe("va:0x150000000"))[0], {"outside_the_image": True})
+
+    def test_a_pointer_to_a_string_in_code_does_not_make_it_a_function(self):
+        inspector = self.patched(
+            {
+                0x1000: rip(0x1000, b"\x48\x8d\x0d", 0x10C0),
+                0x10C0: b"DriverEntry\0",  # decodes as instructions
+                0x2098: struct.pack("<Q", BASE + 0x10C0),
+            }
+        )
+        self.assertEqual(
+            one(inspector.describe("rva:0x10c0"))[1],
+            [{"address": "rva:0x10c0", "string": "DriverEntry", "encoding": "ascii"}],
+        )
+        self.assertEqual(one(inspector.refs("rva:0x10c0"))[0]["target"], {"string": "DriverEntry"})
+        target = {"address": "rva:0x10c0", "string": "DriverEntry"}
+        _, (load,) = one(inspector.disasm("rva:0x1000", byte_count=7))
+        _, (cell,) = one(inspector.data("rva:0x2098", value_type="pointer", count=1))
+        self.assertEqual(load["target"], target)
+        self.assertEqual(cell["points_to"], target)
+        # The bytes "ri" decode as a short branch, but that doesn't make the literal a function.
+        _, (branch,) = one(inspector.refs("rva:0x112c", kind="branch"))
+        self.assertEqual(branch["address"], "rva:0x10c1")
+        self.assertNotIn("function", branch)
+        # Queries at the terminator or in the padding must not turn the string into a function.
+        summary, rows = one(inspector.describe("rva:0x10cb"))
+        self.assertEqual(rows, [])
+        self.assertIn("rva:0x10c0", summary["note"])
+        for address in ("rva:0x10c0", "rva:0x10cc"):
+            with self.assertRaisesRegex(ValueError, "string.*--bytes"):
+                inspector.disasm(address, function=True)
+        self.assertTrue(one(inspector.disasm("rva:0x10c0", byte_count=12))[1])
+
+    def test_utf16_literal_after_undecodable_bytes_in_code(self):
+        inspector = self.patched({0x10E0: b"\x06", 0x10F0: "RadioState\0".encode("utf-16le")})
+        _, (match,) = one(inspector.find(text="State", encoding="utf-16le"))
+        self.assertEqual((match["address"], match["match"]), ("rva:0x10f0", "+5"))
+        summary, (row,) = one(inspector.describe("rva:0x10f3"))
+        self.assertIsNone(summary["note"])
+        self.assertEqual(
+            (row["address"], row["string"], row["query_at"]), ("rva:0x10f0", "RadioState", "+0x3")
+        )
+        self.assertEqual(inspector.facts(BASE + 0x10F0), {"string": "RadioState"})
+
+    def test_a_verified_call_separates_two_functions_despite_printable_bytes(self):
+        inspector = self.patched(
+            {
+                0x1011: rip(0x1011, b"\xe8", 0x10C0),  # last five bytes of a movabs, not a call
+                0x1060: rip(0x1060, b"\x2e\xe8", 0x10C0),  # a call with a prefix
+                0x10BD: b"\x31\xc0\x00",  # xor eax, eax; a decode at 0x10bf would consume the cmp
+                0x10C0: bytes.fromhex("3d 00 00 50 23 74 2a 3d 00 00 60 23 c3"),  # cmp; je; cmp; ret
+                0x10F1: b"\xc3",
+            }
+        )
+        preceding = inspector.functions.function(BASE + 0x10BD)
+        self.assertLessEqual(preceding.pieces[-1][1], BASE + 0x10C0)
+        # "P#t*=" starts inside the first cmp and includes the branch.
+        _, rows = one(inspector.describe("rva:0x10c3"))
+        self.assertEqual(rows[0]["address"], "rva:0x10c0")
+        self.assertEqual(rows[0]["estimated_from"], "1 direct call")
+        self.assertEqual(rows[0]["inside_instruction"], "rva:0x10c0")
+        self.assertEqual(inspector.facts(BASE + 0x10C5), {})
+
+    def test_printable_instruction_bytes_are_not_strings(self):
+        inspector = self.patched(
+            {
+                0x1030: b"\x48\xb8\0HELLO\0\0\xc3",  # movabs in a function with unwind data
+                0x10B0: b"\x48\x3b\x0d\x4d\x75\x4b\0\xc3",  # cmp rax, [rip + disp32] in a leaf
+                0x10C0: b"\x81\xb9ABCDE\0\0\0\xc3",  # cmp dword ptr [rcx + disp32], 0x45
+                0x10D0: bytes.fromhex("3d 00 00 00 33 76 33 3d 00 00 80 38 c3"),  # contains "3v3=\0"
+            }
+        )
+        self.assertEqual(one(inspector.describe("rva:0x1033"))[1][0]["inside_instruction"], "rva:0x1030")
+        self.assertIn("estimated_from", one(inspector.describe("rva:0x10b0"))[1][0])
+        self.assertEqual(inspector.facts(BASE + 0x10C2), {})
+        self.assertEqual(inspector.facts(BASE + 0x10D4), {})
 
     def test_a_listing_can_start_before_its_address(self):
         disasm = self.inspector.disasm

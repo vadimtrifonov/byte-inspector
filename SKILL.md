@@ -72,9 +72,9 @@ JSONL is not accepted as input.
 A function is every unwind entry that chains to one start.
 `pieces` lists its byte ranges; compilers place rarely executed pieces far from the start.
 
-Leaf functions have no unwind data.
-Their extent is estimated by decoding forward from the end of the preceding function with unwind data, and labelled `estimated from` with the evidence for the start: `N direct calls`, `N pointers`, or `the preceding code only`.
-In tests on functions with known starts, the start was wrong in 0–2% of estimates from calls or pointers and in 0.2–7% of estimates from the preceding code only, more often in DLLs than in game executables.
+For functions without unwind data, `estimated from` says what points to the proposed start.
+A direct call shows that the address is used as code; a stored pointer can also point to data.
+`the preceding code only` means neither was found.
 An estimated function ends at the first return or jump that no earlier branch passes; later blocks reached only from elsewhere are not included.
 
 A function without unwind data is named only where a command estimates it: `describe`, `disasm --function`, and the instruction rows of `refs`.
@@ -173,7 +173,8 @@ rva:0x4af7310  string "ActivateTypeMode"  match +8
 ```
 
 Each `--text`, `--pattern`, or `--value` is a query.
-A text row leads with the start of the run of printable characters that holds the match, which is the address code refers to; `match` is the position of the match in it.
+A text row leads with the start of the enclosing string, so piping `find --text TypeMode` to `refs -` finds references to `ActivateTypeMode`.
+For `match +N`, add N bytes to the row address for ASCII or 2N bytes for UTF-16LE to reach the match itself.
 Decorated C++ type names such as `.?AVActor@@` are found this way.
 
 Text is `ascii` (default), `utf-16le`, or `both`.

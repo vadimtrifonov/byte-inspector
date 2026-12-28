@@ -25,21 +25,36 @@ def pattern_bytes(text):
     return b"".join(b"." if token == "??" else re.escape(bytes.fromhex(token)) for token in tokens)
 
 
-def rel32_fields(data, low, high, start_va, target, *, width=1, extra=0, modulus=ADDRESS_LIMIT):
-    """Yield (offset, destination) of 32-bit relative fields in data[low:high] that refer into a target range.
+def calls_into(data, low, high, start_va, floor, ceiling):
+    """Yield (site VA, destination VA) for E8 rel32 calls into [floor, ceiling), before boundary checks."""
+    base = start_va - low
+    for window in range(low, high - 4, WINDOW):
+        stop = min(window + WINDOW, high - 4)
+        # In a 64 KiB window the third displacement byte ranges over only a few values, even
+        # for a large destination range. Look ahead so an E8 inside a displacement is tried too.
+        first = (floor - (base + stop - 1 + 5)) >> 16
+        last = (ceiling - 1 - (base + window + 5)) >> 16
+        allowed = bytes(n & 0xFF for n in range(first, last + 1))
+        pattern = re.compile(rb"\xe8(?=..[" + re.escape(allowed) + rb"])", re.DOTALL)
+        for match in pattern.finditer(data, window, stop + 3):
+            site = base + match.start()
+            target = (site + 5 + struct.unpack_from("<i", data, match.start() + 1)[0]) % ADDRESS_LIMIT
+            if floor <= target < ceiling:
+                yield site, target
 
-    A field at offset f, loaded at va(f), refers to (va(f) + 4 + extra + stored) % modulus; it matches when
-    that lands in [target, target + width).
-    Within one 64 KiB window of offsets the stored values span few 64 KiB blocks, so the two upper bytes
-    take few values and each window needs only a few 2-byte searches.
+
+def rel32_fields(data, low, high, start_va, target, *, extra=0, modulus=ADDRESS_LIMIT):
+    """Yield offsets of 32-bit relative fields in data[low:high] that refer to target.
+
+    A field at offset f, loaded at va(f), refers to (va(f) + 4 + extra + stored) % modulus.
+    Within one 64 KiB window of offsets the two upper bytes take at most two values.
     """
     signed = modulus == ADDRESS_LIMIT
     for window in range(low, high, WINDOW):
         stop = min(high, window + WINDOW)
         first = (target - (start_va + stop - 1 - low + 4 + extra)) % modulus
-        span = stop - 1 - window + width - 1
         uppers = set()
-        for step in (*range(0, span + 1, WINDOW), span):
+        for step in (0, stop - 1 - window):
             value = (first + step) % modulus
             if signed:
                 value -= ADDRESS_LIMIT if value >> 63 else 0
@@ -56,5 +71,5 @@ def rel32_fields(data, low, high, start_va, target, *, width=1, extra=0, modulus
                     continue
                 stored = struct.unpack_from("<i", data, field)[0]
                 destination = (start_va + field - low + 4 + extra + stored) % modulus
-                if (destination - target) % modulus < width:
-                    yield field, destination
+                if destination == target:
+                    yield field

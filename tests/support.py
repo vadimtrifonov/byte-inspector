@@ -1,7 +1,26 @@
+import contextlib
+import io
 import struct
 from pathlib import Path
+from unittest import mock
+
+from scripts.__main__ import main
 
 BASE = 0x140000000
+
+
+def invoke_cli(*arguments, stdin=""):
+    out, err = io.StringIO(), io.StringIO()
+    with (
+        contextlib.redirect_stdout(out),
+        contextlib.redirect_stderr(err),
+        mock.patch("sys.stdin", io.StringIO(stdin)),
+    ):
+        try:
+            code = main([str(argument) for argument in arguments])
+        except SystemExit as exit:
+            code = exit.code
+    return code, out.getvalue().splitlines(), err.getvalue()
 
 
 def fixture(path, patches=None):

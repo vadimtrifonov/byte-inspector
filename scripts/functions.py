@@ -12,12 +12,11 @@ from functools import cached_property, lru_cache
 
 lazy import capstone as cs
 
-from .scan import occurrences, rel32_fields
+from .scan import calls_into, occurrences
 from .sources import ADDRESS_LIMIT
 
 MAX_DECODE_BYTES = 1 << 20
 CALL_CHECKS = 16
-PADDING = {"int3", "nop"}
 ENDINGS = {"ret", "retf", "jmp", "int3", "iretq", "ud2"}
 
 VERIFIED = "verified"
@@ -41,6 +40,12 @@ class Functions:
     @cached_property
     def lite(self):
         return cs.Cs(cs.CS_ARCH_X86, cs.CS_MODE_64)
+
+    @cached_property
+    def decoder(self):
+        md = cs.Cs(cs.CS_ARCH_X86, cs.CS_MODE_64)
+        md.detail = True
+        return md
 
     # Unwind data
 
@@ -189,13 +194,22 @@ class Functions:
 
     # Functions without unwind data
 
-    def estimate(self, va):
-        """Walk forward from the last known function end to find the function that holds this address.
+    def _verified_call(self, site):
+        """Is the E8 at site the opcode of a direct call, possibly after instruction prefixes?"""
+        start = self.instruction_at(site)
+        if start is None:
+            return False
+        raw = self.source.read(start, site + 5 - start)
+        ins = next(self.decoder.disasm(raw, start, count=1), None)
+        if ins is None or ins.size != len(raw):
+            return False
+        return ins.group(cs.CS_GRP_CALL) and ins.imm_size == 4
 
-        A function ends at a return or jump that no earlier branch jumps past.
-        An address that a verified call instruction or a stored pointer refers to starts a function.
-        Bytes that are not code, such as the jump table of a function without unwind data, stop decoding;
-        the walk then starts past them, at the nearest such address at or before this one.
+    def estimate(self, va, *, require_call=False):
+        """Estimate the function holding an address in a gap in the unwind data.
+
+        A verified call gives a starting point even if an earlier decode would step over it.
+        With require_call, return None for weaker estimates: a pointer can also refer to data.
         """
         source = self.source
         region = source.region_at(va)
@@ -212,90 +226,93 @@ class Functions:
             raise ValueError(
                 "No function data within 1 MiB before this address; give disasm an explicit --bytes"
             )
-        return self._walk(va, floor, ceiling)
-
-    def _walk(self, va, floor, ceiling):
-        source = self.source
         sites, pointers = self._entries_into(floor, ceiling)
-        strong = sorted({*sites, *pointers})
-        verified = {}
 
         def calls(target):
-            if target not in verified:
-                checked = sites.get(target, ())[:CALL_CHECKS]
-                verified[target] = sum(1 for site in checked if self.boundary(site) == VERIFIED)
-            return verified[target]
+            return sum(self._verified_call(site) for site in sites[target][:CALL_CHECKS])
 
-        def entered(address):
-            return address in pointers or calls(address) > 0
+        targets = sorted(sites)
+        index = bisect.bisect_right(targets, va)
+        called = None
+        for target in reversed(targets[:index]):
+            if count := calls(target):
+                called = target
+                break
+        if require_call and called is None:
+            return None  # Don't decode a whole literal pool just to identify a string.
+        ceiling = next((target for target in targets[index:] if calls(target)), ceiling)
+        start, end = self._walk(va, floor, ceiling, called, pointers)
+        if require_call and start != called:
+            return None
+
+        evidence = []
+        if start == called:
+            more = "at least " if len(sites[start]) > CALL_CHECKS else ""
+            evidence.append(f"{more}{count} direct call{'s' if count != 1 else ''}")
+        if pointers[start]:
+            evidence.append(f"{pointers[start]} pointer{'s' if pointers[start] != 1 else ''}")
+        return Function(start, ((start, end),), tuple(evidence or ["the preceding code only"]))
+
+    def _walk(self, va, floor, ceiling, called, pointers):
+        """Decode until a return or jump that no earlier branch jumps past.
+
+        A stored pointer can mark a new entry at an instruction boundary, or restart the walk
+        after undecodable bytes such as a jump table.
+        """
+        source = self.source
+        begin = floor if called is None else called
+        ordered = sorted(pointers)
 
         def stopped(begin):
             """Where decoding from `begin` stops before it gets to the address; None when it gets there."""
             stop = begin
             for address, size, _, _ in self.lite.disasm_lite(source.read(begin, ceiling - begin), begin):
-                if address >= va:
-                    return None
                 stop = address + size
+                if stop > va:
+                    return None
             return stop
 
-        begin = floor
-        while (stop := stopped(begin)) is not None:
-            low, high = bisect.bisect_right(strong, stop), bisect.bisect_right(strong, va)
-            begin = next((address for address in reversed(strong[low:high]) if entered(address)), None)
-            if begin is None:
+        if (stop := stopped(begin)) is not None:
+            index = bisect.bisect_right(ordered, va)
+            if not index or ordered[index - 1] <= stop or stopped(ordered[index - 1]) is not None:
                 raise ValueError(
                     "Cannot estimate a function: bytes before this address do not decode as code, "
                     "and no direct call or pointer shows a function start after them"
                 )
+            begin = ordered[index - 1]
 
-        start = end = on_boundary = None
-        ended, reach, padding = True, 0, False
+        start = end = None
+        ended, reach = True, 0
         for address, size, mnemonic, operands in self.lite.disasm_lite(
             source.read(begin, ceiling - begin), begin
         ):
-            if on_boundary is None and address > va:
-                on_boundary = False
-            if on_boundary is not None and (
-                ended
-                or (mnemonic == "int3" and reach <= address)
-                or (address != start and address in strong and entered(address))
-            ):
+            if address > va and (ended or (mnemonic == "int3" and reach <= address) or address in pointers):
                 end = address
                 break
             if ended:
-                if mnemonic in PADDING and address != va:
+                if mnemonic == "int3" or (mnemonic == "nop" and address not in (va, called)):
                     start = None
+                    if address == va:
+                        break
                     continue
-                if mnemonic == "int3":
-                    padding = True
-                    break
                 start, ended, reach = address, False, 0
-            elif on_boundary is None and address != start and address in strong and entered(address):
+            elif address in pointers:
                 start, reach = address, 0
-            if address == va:
-                on_boundary = True
             if mnemonic[0] == "j" or mnemonic.startswith("loop"):
                 try:
                     target = int(operands, 16)
                 except ValueError:
                     target = None
                 if target is not None and address < target < ceiling and target > reach:
-                    low = bisect.bisect_right(strong, address + size)
-                    high = bisect.bisect_right(strong, target)
-                    if not any(entered(candidate) for candidate in strong[low:high]):
+                    index = bisect.bisect_right(ordered, address + size)
+                    if index == len(ordered) or ordered[index] > target:
                         reach = target
             if mnemonic in ENDINGS and reach < address + size:
                 ended = True
             end = address + size
-        if start is None or padding:
+        if start is None:
             raise ValueError("No function here: the address is in padding between functions")
-        evidence = []
-        if calls(start):
-            more = "at least " if len(sites[start]) > CALL_CHECKS else ""
-            evidence.append(f"{more}{calls(start)} direct call{'s' if calls(start) != 1 else ''}")
-        if pointers.get(start):
-            evidence.append(f"{pointers[start]} pointer{'s' if pointers[start] != 1 else ''}")
-        return Function(start, ((start, end),), tuple(evidence or ["the preceding code only"]))
+        return start, end
 
     @lru_cache(maxsize=256)
     def _entries_into(self, floor, ceiling):
@@ -305,9 +322,8 @@ class Functions:
         sites = defaultdict(list)
         for low, high in source.spans(executable=True):
             start_va = source.va_of_offset(low)
-            for field, target in rel32_fields(data, low, high, start_va, floor, width=ceiling - floor):
-                if field > low and data[field - 1] == 0xE8:
-                    sites[target].append(start_va + field - 1 - low)
+            for site, target in calls_into(data, low, high, start_va, floor, ceiling):
+                sites[target].append(site)
         pointers = Counter()
         for block in range(floor >> 16, ((ceiling - 1) >> 16) + 1):
             prefix = struct.pack("<Q", block << 16)[2:]

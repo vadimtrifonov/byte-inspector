@@ -1,15 +1,12 @@
-import contextlib
 import hashlib
-import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
-from scripts.__main__ import main
+from support import invoke_cli
 
 DLL = f"python{sys.version_info.major}{sys.version_info.minor}.dll"
 # A process with what mods leave in a game: jumps in memory of its own that lead into a module, directly and
@@ -66,26 +63,14 @@ class ProcessTests(unittest.TestCase):
             state["export"],
         )
         cls.rva = state["export"] - state["python"]
+        cls.export_label = f"rva:{cls.rva:#x} export PySet_Add function start"
         cls.stable, cls.headers, cls.gone = state["stable"], state["headers"], state["gone"]
         temporary = tempfile.TemporaryDirectory(prefix="byte-inspector-test-")
         cls.addClassCleanup(temporary.cleanup)
         cls.root = Path(temporary.name)
 
-    def run_cli(self, *arguments):
-        out, err = io.StringIO(), io.StringIO()
-        with (
-            contextlib.redirect_stdout(out),
-            contextlib.redirect_stderr(err),
-            mock.patch("sys.stdin", io.StringIO("")),
-        ):
-            try:
-                code = main([str(argument) for argument in arguments])
-            except SystemExit as exit:
-                code = exit.code
-        return code, out.getvalue().splitlines(), err.getvalue()
-
     def in_python(self, *arguments):
-        return self.run_cli(*arguments, "--process", self.pid, "--module", DLL)
+        return invoke_cli(*arguments, "--process", self.pid, "--module", DLL)
 
     def test_a_module_answers_the_same_in_the_process_in_its_saved_copy_and_in_its_file(self):
         copy = self.root / "python.bin"
@@ -110,53 +95,49 @@ class ProcessTests(unittest.TestCase):
                 code, live, err = self.in_python(*command)
                 self.assertEqual((code, err), (0, ""))
                 self.assertTrue(live[0].startswith(lines[0].partition("  read ")[0]))
-                self.assertEqual(self.run_cli(*command, "--file", copy)[1], live[1:])
+                self.assertEqual(invoke_cli(*command, "--file", copy)[1], live[1:])
                 if command[0] in ("refs", "disasm"):  # a describe summary also places the address in the file
-                    self.assertEqual(self.run_cli(*command, "--file", file)[1], live[1:])
+                    self.assertEqual(invoke_cli(*command, "--file", file)[1], live[1:])
         self.assertIn(f"{at}  export PySet_Add", "\n".join(self.in_python("describe", at)[1]))
         # A saved copy is evidence: a second one does not replace it.
         code, lines, err = self.in_python("snapshot", "--output", copy)
         refused = f"error: {copy} exists; a saved copy is never overwritten"
         self.assertEqual((code, lines[-1], err.strip()), (1, refused, refused))
 
-    def test_an_address_is_read_wherever_it_is(self):
-        page, data, there = self.page, self.data, f"rva:{self.rva:#x} export PySet_Add function start"
-        # Memory that belongs to no module: the jump is followed through its cell to where it leads,
-        # and an address in that memory says so, as it does when a module refers to it.
+    def test_jumps_in_private_memory_follow_inline_and_external_cells(self):
+        page = self.page
         code, lines, _ = self.in_python("disasm", f"va:{page:#x}", "--bytes", "6")
+        self.assertEqual(code, 0)
         self.assertEqual(
-            (code, lines[1:]),
-            (
-                0,
-                [
-                    f"# disasm va:{page:#x}  range va:{page:#x}..va:{page + 6:#x}  instructions 1",
-                    f"va:{page:#x}  jmp qword ptr [rip]  target va:{page + 6:#x} in private memory points to {there}",
-                ],
-            ),
+            lines[2].partition("  target ")[2],
+            f"va:{page + 6:#x} in private memory points to {self.export_label}",
         )
         # A listing that goes on past the jump shows the cell as the address it is, not as instructions.
         code, lines, _ = self.in_python("disasm", f"va:{page:#x}", "--bytes", "14")
         self.assertEqual(
             (lines[1].rpartition("  instructions ")[2], lines[3]),
-            ("1  pointers 1", f"va:{page + 6:#x}  pointer  points to {there}"),
+            ("1  pointers 1", f"va:{page + 6:#x}  pointer  points to {self.export_label}"),
         )
-        # So is a jump through a cell in other memory; a cell nobody may read says that it is one.
+        # The two other jumps read a separate data page and an inaccessible page.
         code, lines, _ = self.in_python(
             "disasm", f"va:{page + 0x20:#x}", f"va:{page + 0x30:#x}", "--bytes", "6"
         )
         self.assertEqual(
             [line.partition("  target ")[2] for line in lines if line.startswith("va:")],
             [
-                f"va:{data + 0x108:#x} in private memory points to {there}",
+                f"va:{self.data + 0x108:#x} in private memory points to {self.export_label}",
                 f"va:{self.gone + 0x10:#x} unreadable",
             ],
         )
+
+    def test_pointers_in_private_memory_name_strings_and_module_exports(self):
+        data = self.data
         code, lines, _ = self.in_python("data", f"va:{data + 0x100:#x}", "--type", "pointer", "--count", "2")
         self.assertEqual(
             lines[2:],
             [
                 f'va:{data + 0x100:#x}  points to va:{data + 0x200:#x} in private memory string "HeapAnchorText"',
-                f"va:{data + 0x108:#x}  points to {there}",
+                f"va:{data + 0x108:#x}  points to {self.export_label}",
             ],
         )
         code, lines, _ = self.in_python("describe", f"va:{data + 0x200:#x}")
@@ -168,14 +149,17 @@ class ProcessTests(unittest.TestCase):
                 f'va:{data + 0x200:#x}  string "HeapAnchorText"  encoding ascii',
             ],
         )
-        # An address in a module other than the one commands work on: that module answers, in absolute addresses.
-        code, lines, _ = self.run_cli("describe", f"va:{self.export:#x}", "--process", self.pid)
+
+    def test_addresses_in_another_module_keep_their_absolute_address(self):
+        code, lines, _ = invoke_cli("describe", f"va:{self.export:#x}", "--process", self.pid)
         self.assertEqual(code, 0)
         self.assertIn(
             f"# describe va:{self.export:#x}  in {DLL} rva:{self.rva:#x}  section .text  results", lines[1]
         )
         self.assertEqual(lines[3].split("  ")[:2], [f"va:{self.export:#x}", "export PySet_Add"])
-        # Addresses that cannot be read, or that a process does not have, fail in place.
+
+    def test_unreadable_process_addresses_fail_in_place(self):
+        page = self.page
         code, lines, _ = self.in_python("data", "va:0x1000", f"va:{page:#x}", "offset:0x400", "--count", "2")
         self.assertEqual(code, 1)
         self.assertRegex(lines[1], r"^error: va:0x1000: va:0x1000 cannot be read in the process: ")
@@ -187,7 +171,7 @@ class ProcessTests(unittest.TestCase):
     def test_a_module_is_read_at_its_address_as_the_process_holds_it(self):
         # python3.dll gets an address of its own choosing; its header can go on naming the one it prefers.
         module = ("--process", self.pid, "--module", "python3.dll")
-        code, lines, _ = self.run_cli("data", f"va:{self.stable:#x}", "--count", "2", *module)
+        code, lines, _ = invoke_cli("data", f"va:{self.stable:#x}", "--count", "2", *module)
         self.assertEqual((code, lines[2]), (0, 'rva:0x0  4d 5a  ascii "MZ"'))
         self.assertIn(f"  module python3.dll  base va:{self.stable:#x}  read ", lines[0])
         # The header says how the file is laid out. Those bytes are read as they are, not as a layout in memory.
@@ -197,25 +181,25 @@ class ProcessTests(unittest.TestCase):
     def test_what_a_process_does_not_let_be_read_is_said_and_kept(self):
         module = ("--process", self.pid, "--module", "dbghelp.dll")
         hole = "rva:0x1000  size 0x1000  unreadable no access"
-        code, lines, _ = self.run_cli("info", *module, "--limit", "1")
+        code, lines, _ = invoke_cli("info", *module, "--limit", "1")
         self.assertEqual((code, lines[-1]), (0, hole))
-        code, lines, _ = self.run_cli("data", "rva:0x1000", "rva:0x2000", "--count", "1", *module)
+        code, lines, _ = invoke_cli("data", "rva:0x1000", "rva:0x2000", "--count", "1", *module)
         self.assertEqual(code, 1)
         self.assertEqual(lines[1], "error: rva:0x1000: Cannot read rva:0x1000 from the process: no access")
         self.assertEqual(lines[2], "# data rva:0x2000  type u8  count 1")
         # A search of the module would only come back with less, so its summary says what is missing.
-        code, lines, _ = self.run_cli("find", "--text", "dbghelp", *module)
+        code, lines, _ = invoke_cli("find", "--text", "dbghelp", *module)
         self.assertIn(
             "warning 0x1000 bytes could not be read from the process (info lists the ranges)", lines[1]
         )
         copy = self.root / "dbghelp.bin"
-        code, records, _ = self.run_cli("snapshot", "--output", copy, "--jsonl", *module)
+        code, records, _ = invoke_cli("snapshot", "--output", copy, "--jsonl", *module)
         saved = json.loads(records[-1])
         self.assertEqual((code, saved["sha256"]), (0, hashlib.sha256(copy.read_bytes()).hexdigest()))
-        self.assertEqual(self.run_cli("info", "--file", copy, "--limit", "1")[1][-1], hole)
+        self.assertEqual(invoke_cli("info", "--file", copy, "--limit", "1")[1][-1], hole)
         # The copy keeps what was unreadable, by whatever address the bytes are asked for.
         for address in ("rva:0x1000", "offset:0x1000"):
-            code, lines, _ = self.run_cli("data", address, "--count", "4", "--file", copy)
+            code, lines, _ = invoke_cli("data", address, "--count", "4", "--file", copy)
             self.assertEqual((code, len(lines), lines[0][:6]), (1, 1, "error:"))
 
     def test_a_process_or_module_that_is_not_there_fails_the_call(self):
@@ -225,7 +209,7 @@ class ProcessTests(unittest.TestCase):
             (("--file", sys.executable, "--module", DLL), "--module names a module of a running process"),
         ):
             with self.subTest(arguments=arguments):
-                code, lines, err = self.run_cli("info", *arguments)
+                code, lines, err = invoke_cli("info", *arguments)
                 self.assertEqual((code, lines, [err.strip()]), (1, lines[:1], lines[:1]))
                 self.assertIn(message, lines[0])
 

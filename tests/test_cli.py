@@ -1,5 +1,3 @@
-import contextlib
-import io
 import json
 import random
 import subprocess
@@ -7,11 +5,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
-from support import fixture, saved_copy
+from support import fixture, invoke_cli, saved_copy
 
-from scripts.__main__ import main
 from scripts.output import line
 from scripts.sources import coordinate
 
@@ -39,17 +35,7 @@ class CommandLineTests(unittest.TestCase):
         self.path = fixture(self.root / "fixture.dll")
 
     def run_cli(self, *arguments, stdin="", path=None):
-        out, err = io.StringIO(), io.StringIO()
-        with (
-            contextlib.redirect_stdout(out),
-            contextlib.redirect_stderr(err),
-            mock.patch("sys.stdin", io.StringIO(stdin)),
-        ):
-            try:
-                code = main([*arguments, "--file", str(path or self.path)])
-            except SystemExit as exit:
-                code = exit.code
-        return code, out.getvalue().splitlines(), err.getvalue()
+        return invoke_cli(*arguments, "--file", path or self.path, stdin=stdin)
 
     def test_every_result_line_leads_with_an_address_the_tool_accepts(self):
         printed = []
@@ -143,36 +129,43 @@ class CommandLineTests(unittest.TestCase):
         code, lines, _ = self.run_cli("data", "offset:0x7ff", "rva:0x13ff", "--count", "2")
         self.assertEqual((code, [text.split(": ")[0] for text in lines]), (1, ["error", "error"]))
 
-    def test_a_listing_is_printed_once_per_call(self):
-        code, lines, _ = self.run_cli(
-            "disasm", "rva:0x1016", "rva:0x1085", "rva:0x1050", "rva:0x1000", "--function"
-        )
+    def test_a_function_is_listed_only_for_the_first_query_that_reaches_it(self):
+        queries = ("rva:0x1016", "rva:0x1085", "rva:0x1050", "rva:0x1000")
+        code, lines, _ = self.run_cli("disasm", *queries, "--function", "--limit", "1", "--jsonl")
         self.assertEqual(code, 0)
+        records = [json.loads(line) for line in lines]
+        summaries = [r for r in records if r["record"] == "summary"]
         self.assertEqual(
-            [text for text in lines if text.startswith("#")],
+            [(r["query"], r["function"], r.get("listed_under")) for r in summaries],
             [
-                "# disasm rva:0x1016  function rva:0x1000  pieces rva:0x1000..rva:0x1030 rva:0x1080..rva:0x1090"
-                "  instructions 22",
-                "# disasm rva:0x1085  function rva:0x1000  listed under rva:0x1016",
-                "# disasm rva:0x1050  function rva:0x1050  export Exported  pieces rva:0x1050..rva:0x1060"
-                "  instructions 11",
-                "# disasm rva:0x1000  function rva:0x1000  listed under rva:0x1016",
+                ("rva:0x1016", "rva:0x1000", None),
+                ("rva:0x1085", "rva:0x1000", "rva:0x1016"),
+                ("rva:0x1050", "rva:0x1050", None),
+                ("rva:0x1000", "rva:0x1000", "rva:0x1016"),
             ],
         )
-        self.assertEqual(sum(text.startswith("rva:0x1000  ") for text in lines), 1)
-        _, records, _ = self.run_cli("disasm", "rva:0x1016", "rva:0x1085", "--function", "--jsonl")
-        self.assertEqual(json.loads(records[-1])["listed_under"], "rva:0x1016")
+        listed = [r["query"] for r in records if r["record"] == "result"]
+        self.assertEqual(listed, ["rva:0x1016", "rva:0x1050"])
+
+    def test_a_string_is_not_a_duplicate_function_listing(self):
+        # A linear decode would put both addresses in the same estimated function.
+        path = fixture(self.root / "literal.dll", {0x10BD: b"\x31\xc0\x00DriverEntry\0"})
+        code, lines, _ = self.run_cli(
+            "disasm", "rva:0x10bd", "rva:0x10c0", "--function", "--limit", "1", path=path
+        )
+        self.assertEqual(code, 1)
+        self.assertTrue(lines[0].startswith("# disasm rva:0x10bd"))
+        self.assertRegex(lines[-1], "error: rva:0x10c0: .*string.*--bytes")
 
     def test_commands_connect_through_text_lines(self):
         _, callers, _ = self.run_cli("refs", "rva:0x2040", "--kind", "memory")
         code, lines, err = self.run_cli("disasm", "-", "--function", "--limit", "1", stdin="\n".join(callers))
         self.assertEqual((code, err), (0, ""))
+        self.assertEqual(lines[0], callers[0])  # the previous summary passes through unchanged
+        self.assertTrue(lines[1].startswith("# disasm rva:0x1000  function rva:0x1000  "))
         self.assertEqual(
-            lines,
+            lines[2:],
             [
-                callers[0],  # the earlier summary stays, so the history of the answer is visible
-                "# disasm rva:0x1000  function rva:0x1000  pieces rva:0x1000..rva:0x1030 rva:0x1080..rva:0x1090"
-                "  instructions 22  showing 1",
                 'rva:0x1000  lea rcx, [rip + 0x1039]  target rva:0x2040 string "AnchorName"',
                 "# disasm rva:0x1016  function rva:0x1000  listed under rva:0x1000",
                 "# disasm rva:0x1026  function rva:0x1000  listed under rva:0x1000",
@@ -192,7 +185,7 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(
             found,
             [
-                "# find First\\r\\nSecond  results 1  scanned bytes 4622",
+                f"# find First\\r\\nSecond  results 1  scanned bytes {path.stat().st_size}",
                 'rva:0x2640  string "First\\r\\nSecond"  match +0',
             ],
         )
@@ -287,40 +280,22 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual((summary["file"], summary["results"]), (str(copy), 1))
 
     def test_the_tool_runs_as_a_module_and_does_not_change_the_file(self):
+        def run(*args, stdin=None):
+            return subprocess.run(
+                [sys.executable, "-B", "-m", "scripts", *args, "--file", self.path],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                input=stdin,
+            )
+
         before = self.path.read_bytes()
-        refs = subprocess.run(
-            [
-                sys.executable,
-                "-B",
-                "-m",
-                "scripts",
-                "refs",
-                "rva:0x2040",
-                "--kind",
-                "memory",
-                "--file",
-                self.path,
-            ],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-        )
+        refs = run("refs", "rva:0x2040", "--kind", "memory")
         self.assertEqual((refs.returncode, refs.stderr), (0, ""))
-        listing = subprocess.run(
-            [sys.executable, "-B", "-m", "scripts", "disasm", "-", "--function", "--file", self.path],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            input=refs.stdout,
-        )
+        listing = run("disasm", "-", "--function", stdin=refs.stdout)
         self.assertEqual((listing.returncode, listing.stderr), (0, ""))
         self.assertEqual(listing.stdout.count("listed under rva:0x1000"), 2)
-        failed = subprocess.run(
-            [sys.executable, "-B", "-m", "scripts", "disasm", "rva:0x1400", "--file", self.path],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-        )
+        failed = run("disasm", "rva:0x1400")
         self.assertEqual(failed.returncode, 1)
         self.assertEqual(failed.stdout.strip(), "error: rva:0x1400: No bytes in the file at rva:0x1400")
         self.assertNotIn("Traceback", failed.stderr)

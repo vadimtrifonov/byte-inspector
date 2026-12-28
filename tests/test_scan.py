@@ -4,6 +4,7 @@ import struct
 import unittest
 
 from scripts.references import fields
+from scripts.scan import calls_into
 from scripts.sources import ADDRESS_LIMIT
 
 
@@ -73,6 +74,22 @@ class OperandFieldTests(unittest.TestCase):
                         checked += 1
                         matched += bool(expected)
         self.assertGreater(matched, checked // 3)  # the comparison is not vacuous
+
+    def test_calls_into_a_range_include_overlapping_opcodes_across_windows(self):
+        low = 7
+        boundary = low + 2**16
+        high = boundary + 12
+        data = bytearray(high)
+        # The first opcode ends a search window; its displacement contains the second opcode.
+        data[boundary - 1 : boundary + 5] = bytes.fromhex("e8 e8 00 00 00 00")
+        data[high - 5 :] = bytes.fromhex("e8 fb ff fe ff")  # backward by 64 KiB from the opcode
+        base = 0x140001000
+        site = base + 2**16 - 1
+        self.assertEqual(
+            list(calls_into(data, low, high, base, base + 7, site + 238)),
+            [(site, site + 237), (site + 1, site + 6), (site + 8, base + 7)],
+        )
+        self.assertEqual(list(calls_into(data, low, high, base, base + 8, site + 6)), [])
 
     def test_short_branches_across_address_zero_are_found(self):
         back = bytes.fromhex("90eb80")  # at va 0x10: jmp to 0x13 - 0x80, below zero

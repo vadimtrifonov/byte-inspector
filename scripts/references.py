@@ -108,7 +108,7 @@ def fields(data, low, high, start_va, target, kind, displacement):
                     yield field, width, "disp"
         return
     if kind in ("all", "call", "branch"):
-        direct = sorted(field for field, _ in rel32_fields(data, low, high, start_va, target))
+        direct = sorted(rel32_fields(data, low, high, start_va, target))
         for field in direct:
             if field > low and data[field - 1] == 0xE8:
                 yield field, 4, "imm"
@@ -134,7 +134,7 @@ def fields(data, low, high, start_va, target, kind, displacement):
             field
             for modulus in (ADDRESS_LIMIT, 1 << 32)
             for extra in (0, 1, 2, 4)
-            for field, _ in rel32_fields(data, low, high, start_va, target, extra=extra, modulus=modulus)
+            for field in rel32_fields(data, low, high, start_va, target, extra=extra, modulus=modulus)
         }
         for field in sorted(memory):
             if field > low and data[field - 1] in RIP_MODRM:
@@ -142,10 +142,10 @@ def fields(data, low, high, start_va, target, kind, displacement):
 
 
 class ReferenceScanner:
-    def __init__(self, source, functions, decoder):
-        self.source = source
+    def __init__(self, functions):
+        self.source = functions.source
         self.functions = functions
-        self.md = decoder
+        self.md = functions.decoder
 
     def around(self, field, width, encoding_field, low, high):
         source = self.source
